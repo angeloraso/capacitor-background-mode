@@ -4,6 +4,7 @@ import static android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
 import static android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
 import static android.os.PowerManager.PARTIAL_WAKE_LOCK;
 
+import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -11,6 +12,9 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
+import android.content.ComponentName;
+import android.content.pm.PackageManager;
+import android.content.pm.ServiceInfo;
 import android.content.Intent;
 import android.content.res.Resources;
 import android.os.Build;
@@ -19,6 +23,8 @@ import android.os.PowerManager;
 import android.util.Log;
 import androidx.annotation.NonNull;
 import androidx.core.app.NotificationCompat;
+import androidx.core.app.NotificationManagerCompat;
+import androidx.core.content.ContextCompat;
 import java.lang.ref.WeakReference;
 
 /**
@@ -37,6 +43,95 @@ public class BackgroundModeService extends Service {
     private static final String SILENT_CHANNEL_ID = CHANNEL_ID + "-silent";
     private static volatile WeakReference<BackgroundModeService> runningService = new WeakReference<>(null);
 
+    // All request mutations run on the main thread, including plugin calls and lifecycle callbacks.
+    private static long requestGeneration;
+    private static BackgroundModeSettings requestedSettings;
+    private static boolean startPending;
+    private static WeakReference<BackgroundMode> owner = new WeakReference<>(null);
+
+    static void setOwner(BackgroundMode mode) { owner = new WeakReference<>(mode); }
+    static void clearOwner(BackgroundMode mode) {
+        if (owner.get() == mode) owner.clear();
+    }
+
+    static long prepareStart(BackgroundModeSettings settings) {
+        requestedSettings = settings;
+        startPending = true;
+        return ++requestGeneration;
+    }
+
+    static boolean isStartPending() { return startPending; }
+
+    static void cancelStart() {
+        ++requestGeneration;
+        requestedSettings = null;
+        startPending = false;
+        BackgroundModeService service = runningService.get();
+        if (service != null) {
+            runningService.clear();
+            service.sleepWell();
+        }
+    }
+
+    static void disableMode(Context context) {
+        BackgroundMode mode = owner.get();
+        if (mode != null) {
+            mode.disable();
+        } else {
+            cancelStart();
+            context.stopService(new Intent(context, BackgroundModeService.class));
+        }
+    }
+
+    static int getServiceTypes(BackgroundModeSettings settings) {
+        int types = 0;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            types |= FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && settings.isAllowMicrophoneInBackground()) {
+            types |= FOREGROUND_SERVICE_TYPE_MICROPHONE;
+        }
+        return types;
+    }
+
+    // Pure checks: never open a permission dialog from service/lifecycle callbacks.
+    static String getRequirementsError(Context context, BackgroundModeSettings settings) {
+        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) {
+            return "Notification permission is required";
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.FOREGROUND_SERVICE) != PackageManager.PERMISSION_GRANTED) {
+            return "Declare FOREGROUND_SERVICE in AndroidManifest.xml";
+        }
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.WAKE_LOCK) != PackageManager.PERMISSION_GRANTED) {
+            return "Declare WAKE_LOCK in AndroidManifest.xml";
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.FOREGROUND_SERVICE_SPECIAL_USE) != PackageManager.PERMISSION_GRANTED) {
+            return "Declare FOREGROUND_SERVICE_SPECIAL_USE in AndroidManifest.xml";
+        }
+        if (settings.isAllowMicrophoneInBackground()) {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                return "Microphone permission is required";
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.FOREGROUND_SERVICE_MICROPHONE) != PackageManager.PERMISSION_GRANTED) {
+                return "Declare FOREGROUND_SERVICE_MICROPHONE in AndroidManifest.xml";
+            }
+        }
+        try {
+            ServiceInfo info = context.getPackageManager().getServiceInfo(new ComponentName(context, BackgroundModeService.class), 0);
+            if (!info.enabled) return "BackgroundModeService is disabled";
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                int types = getServiceTypes(settings);
+                if ((info.foregroundServiceType & types) != types) return "Missing foreground service types in AndroidManifest.xml";
+            }
+        } catch (PackageManager.NameNotFoundException e) {
+            return "Declare BackgroundModeService in AndroidManifest.xml";
+        }
+        return null;
+    }
+
     // Partial wake lock to prevent the app from going to sleep when locked
     private PowerManager.WakeLock mWakeLock;
 
@@ -51,22 +146,12 @@ public class BackgroundModeService extends Service {
     }
 
     /**
-     * Put the service in a foreground state to prevent app from being killed
-     * by the OS.
-     */
-    @Override
-    public void onCreate() {
-        super.onCreate();
-        runningService = new WeakReference<>(this);
-    }
-
-    /**
      * No need to run headless on destroy.
      */
     @Override
     public void onDestroy() {
         sleepWell();
-        runningService.clear();
+        if (runningService.get() == this) runningService.clear();
         super.onDestroy();
     }
 
@@ -76,13 +161,26 @@ public class BackgroundModeService extends Service {
      */
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        BackgroundModeSettings settings = intent == null ? null : (BackgroundModeSettings) intent.getSerializableExtra("settings");
-
-        if (settings == null) {
-            settings = new BackgroundModeSettings.Builder().build();
+        long generation = intent == null ? -1 : intent.getLongExtra("requestId", -1);
+        if (generation != requestGeneration || requestedSettings == null) {
+            // disable()/resume may have canceled this intent before Android delivered it.
+            if (requestedSettings == null) stopSelfResult(startId);
+            return START_NOT_STICKY;
         }
-
-        keepAwake(settings);
+        BackgroundModeSettings settings = requestedSettings;
+        startPending = false;
+        try {
+            String error = getRequirementsError(this, settings);
+            if (error != null) throw new SecurityException(error);
+            keepAwake(settings);
+            // Active means startForeground succeeded, not merely that onCreate ran.
+            runningService = new WeakReference<>(this);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Unable to promote background service to foreground", e);
+            cancelStart();
+            sleepWell();
+            stopSelfResult(startId);
+        }
 
         return START_NOT_STICKY;
     }
@@ -92,7 +190,7 @@ public class BackgroundModeService extends Service {
      */
     @Override
     public void onTaskRemoved(Intent rootIntent) {
-        sleepWell();
+        disableMode(this);
         stopSelf();
         super.onTaskRemoved(rootIntent);
     }
@@ -103,13 +201,8 @@ public class BackgroundModeService extends Service {
      */
     @SuppressLint("WakelockTimeout")
     private void keepAwake(final BackgroundModeSettings settings) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            int foregroundServiceType = FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
-            if (settings.isAllowMicrophoneInBackground()) {
-                foregroundServiceType |= FOREGROUND_SERVICE_TYPE_MICROPHONE;
-            }
-
-            startForeground(NOTIFICATION_ID, createNotification(settings), foregroundServiceType);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, createNotification(settings), getServiceTypes(settings));
         } else {
             startForeground(NOTIFICATION_ID, createNotification(settings));
         }
@@ -260,12 +353,17 @@ public class BackgroundModeService extends Service {
     }
 
     static boolean updateRunningNotification(BackgroundModeSettings settings) {
+        // Also replace settings for an intent that has not reached onStartCommand yet.
+        if (requestedSettings != null) requestedSettings = settings;
         BackgroundModeService service = runningService.get();
-        if (service == null) {
+        if (service == null) return false;
+        try {
+            service.updateNotification(settings);
+            return true;
+        } catch (RuntimeException e) {
+            Log.w(service.TAG, "Unable to update background notification", e);
             return false;
         }
-        service.updateNotification(settings);
-        return true;
     }
 
     /**

@@ -27,11 +27,20 @@ export interface ISettings {
      * @default false
      */
     allowMicrophoneInBackground: boolean;
+    /**
+     * Android: arm while the activity is visible, start on native onPause, stop on onResume.
+     * Request notification/microphone permissions before enabling. Does not request permissions.
+     * @default false
+     */
+    autoStartOnBackground?: boolean;
     visibility: 'public' | 'private' | 'secret';
 }
 export interface BackgroundModePlugin {
+    /** Enable/arm the mode. Android rejects missing requirements; automatic mode requires a visible activity. */
     enable(settings: Partial<ISettings>): Promise<void>;
+    /** Disarm, cancel pending starts and stop the service. */
     disable(): Promise<void>;
+    /** Update/store notification settings. Configure lifecycle mode with enable(); microphone type changes apply on the next service start. */
     updateNotification(settings: Partial<ISettings>): Promise<void>;
     checkNotificationsPermission(): Promise<NotificationPermissionStatus>;
     requestNotificationsPermission(): Promise<NotificationPermissionStatus>;
@@ -50,9 +59,11 @@ export interface BackgroundModePlugin {
     isScreenOff(): Promise<{
         isScreenOff: boolean;
     }>;
+    /** Whether the mode is enabled/armed, independently of service execution. */
     isEnabled(): Promise<{
         enabled: boolean;
     }>;
+    /** Whether the foreground service has successfully started and is still running. */
     isActive(): Promise<{
         activated: boolean;
     }>;

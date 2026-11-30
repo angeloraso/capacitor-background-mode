@@ -4,12 +4,15 @@ import android.Manifest;
 import android.content.Context;
 import android.os.Build;
 import android.view.View;
+import android.webkit.WebView;
+import android.webkit.RenderProcessGoneDetail;
 import androidx.appcompat.app.AppCompatActivity;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.PermissionState;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
+import com.getcapacitor.WebViewListener;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
@@ -23,13 +26,47 @@ import com.getcapacitor.annotation.PermissionCallback;
         ),
         @Permission(
             alias = BackgroundModePlugin.BACKGROUND_MODE_MICROPHONE_PERMISSION,
-            strings = { Manifest.permission.FOREGROUND_SERVICE_MICROPHONE, Manifest.permission.RECORD_AUDIO }
+            strings = { Manifest.permission.RECORD_AUDIO }
         )
     }
 )
 public class BackgroundModePlugin extends Plugin {
 
     private BackgroundMode backgroundMode;
+    private boolean webViewReady;
+    private boolean destroyed;
+    private final WebViewListener webViewListener = new WebViewListener() {
+        @Override
+        public void onPageStarted(WebView webView) { webViewReady = false; }
+        @Override
+        public void onPageLoaded(WebView webView) { webViewReady = true; }
+        @Override
+        public boolean onRenderProcessGone(WebView webView, RenderProcessGoneDetail detail) {
+            webViewReady = false;
+            return false;
+        }
+    };
+
+    // Capacitor invokes plugin methods on its worker thread; lifecycle and service use main.
+    private void runOnMain(PluginCall call, Runnable action) {
+        getActivity().runOnUiThread(() -> {
+            if (destroyed) {
+                call.reject("Activity has been destroyed");
+                return;
+            }
+            try {
+                action.run();
+            } catch (RuntimeException e) {
+                call.reject(e.getMessage(), e);
+            }
+        });
+    }
+
+    private boolean requireResumedActivity(PluginCall call) {
+        if (backgroundMode.isActivityResumed()) return true;
+        call.reject("Request permissions while the activity is resumed");
+        return false;
+    }
 
     static final String BACKGROUND_MODE_NOTIFICATIONS_PERMISSION = "notifications";
     static final String BACKGROUND_MODE_MICROPHONE_PERMISSION = "microphone";
@@ -39,10 +76,13 @@ public class BackgroundModePlugin extends Plugin {
         Context context = getContext();
         View webView = bridge.getWebView();
         backgroundMode = new BackgroundMode(activity, context, webView);
+        bridge.addWebViewListener(webViewListener);
         backgroundMode.setBackgroundModeEventListener(this::onBackgroundModeEvent);
     }
 
     void onBackgroundModeEvent(String event) {
+        // Initial resume can precede injection of window.Capacitor. Drop early events.
+        if (destroyed || !webViewReady || bridge == null || bridge.getWebView() == null) return;
         JSObject jsObject = new JSObject();
         switch (event) {
             case BackgroundMode.EVENT_APP_IN_BACKGROUND:
@@ -63,9 +103,15 @@ public class BackgroundModePlugin extends Plugin {
 
         BackgroundModeSettings settings = getBackgroundModeSettings(call);
 
-        backgroundMode.enable(settings);
+        runOnMain(call, () -> {
+            backgroundMode.enable(settings);
+            call.resolve();
+        });
+    }
 
-        call.resolve();
+    @Override
+    public void handleOnPause() {
+        if (backgroundMode != null) backgroundMode.onPause();
     }
 
     /**
@@ -73,7 +119,7 @@ public class BackgroundModePlugin extends Plugin {
      */
     @Override
     public void handleOnStop() {
-        backgroundMode.onStop();
+        if (backgroundMode != null) backgroundMode.onStop();
     }
 
     /**
@@ -81,7 +127,7 @@ public class BackgroundModePlugin extends Plugin {
      */
     @Override
     public void handleOnResume() {
-        backgroundMode.onResume();
+        if (backgroundMode != null) backgroundMode.onResume();
     }
 
     /**
@@ -89,19 +135,19 @@ public class BackgroundModePlugin extends Plugin {
      */
     @Override
     public void handleOnDestroy() {
-        backgroundMode.onDestroy();
+        destroyed = true;
+        webViewReady = false;
+        if (bridge != null) bridge.removeWebViewListener(webViewListener);
+        if (backgroundMode != null) backgroundMode.onDestroy();
     }
 
     @PluginMethod
     public void disable(PluginCall call) {
-        if (getActivity().isFinishing()) {
-            String appFinishingMsg = getActivity().getString(R.string.app_finishing);
-            call.reject(appFinishingMsg);
-            return;
-        }
-
-        backgroundMode.disable();
-        call.resolve();
+        // Logout/cleanup must be allowed even when the activity is finishing.
+        runOnMain(call, () -> {
+            backgroundMode.disable();
+            call.resolve();
+        });
     }
 
     private BackgroundModeSettings getBackgroundModeSettings(PluginCall call) {
@@ -123,6 +169,7 @@ public class BackgroundModePlugin extends Plugin {
         String visibility = call.getString("visibility");
         Boolean disableWebViewOptimization = call.getBoolean("disableWebViewOptimization");
         Boolean allowMicrophoneInBackground = call.getBoolean("allowMicrophoneInBackground");
+        Boolean autoStartOnBackground = call.getBoolean("autoStartOnBackground");
 
         return new BackgroundModeSettings.Builder()
             .title(title)
@@ -143,6 +190,7 @@ public class BackgroundModePlugin extends Plugin {
             .visibility(Visibility.valueOfLabel(visibility))
             .disableWebViewOptimization(disableWebViewOptimization)
             .allowMicrophoneInBackground(allowMicrophoneInBackground)
+            .autoStartOnBackground(autoStartOnBackground)
             .buildRaw();
     }
 
@@ -156,8 +204,10 @@ public class BackgroundModePlugin extends Plugin {
 
         BackgroundModeSettings settings = getBackgroundModeSettings(call);
 
-        backgroundMode.updateNotification(settings);
-        call.resolve();
+        runOnMain(call, () -> {
+            backgroundMode.updateNotification(settings);
+            call.resolve();
+        });
     }
 
     @PluginMethod
@@ -218,23 +268,30 @@ public class BackgroundModePlugin extends Plugin {
 
     @PluginMethod
     public void requestDisableBatteryOptimizations(PluginCall call) {
-        backgroundMode.requestDisableBatteryOptimizations((boolean isIgnoring) -> {
-            JSObject res = new JSObject();
-            res.put("enabled", !isIgnoring);
-            call.resolve(res);
+        runOnMain(call, () -> {
+            if (!requireResumedActivity(call)) return;
+            backgroundMode.requestDisableBatteryOptimizations((boolean isIgnoring) -> {
+                JSObject res = new JSObject();
+                res.put("enabled", !isIgnoring);
+                call.resolve(res);
+            });
         });
     }
 
     @PluginMethod
     public void enableWebViewOptimizations(PluginCall call) {
-        backgroundMode.enableWebViewOptimizations();
-        call.resolve();
+        runOnMain(call, () -> {
+            backgroundMode.enableWebViewOptimizations();
+            call.resolve();
+        });
     }
 
     @PluginMethod
     public void disableWebViewOptimizations(PluginCall call) {
-        backgroundMode.disableWebViewOptimizations();
-        call.resolve();
+        runOnMain(call, () -> {
+            backgroundMode.disableWebViewOptimizations();
+            call.resolve();
+        });
     }
 
     @PluginMethod
@@ -244,11 +301,14 @@ public class BackgroundModePlugin extends Plugin {
 
     @PluginMethod
     public void requestNotificationsPermission(PluginCall call) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || getPermissionState(BACKGROUND_MODE_NOTIFICATIONS_PERMISSION) == PermissionState.GRANTED) {
-            notificationPermissionCallback(call);
-        } else {
-            requestPermissionForAlias(BACKGROUND_MODE_NOTIFICATIONS_PERMISSION, call, "notificationPermissionCallback");
-        }
+        runOnMain(call, () -> {
+            if (!requireResumedActivity(call)) return;
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || getPermissionState(BACKGROUND_MODE_NOTIFICATIONS_PERMISSION) == PermissionState.GRANTED) {
+                notificationPermissionCallback(call);
+            } else {
+                requestPermissionForAlias(BACKGROUND_MODE_NOTIFICATIONS_PERMISSION, call, "notificationPermissionCallback");
+            }
+        });
     }
 
     @PermissionCallback
@@ -265,11 +325,14 @@ public class BackgroundModePlugin extends Plugin {
 
     @PluginMethod
     public void requestMicrophonePermission(PluginCall call) {
-        if (getPermissionState(BACKGROUND_MODE_MICROPHONE_PERMISSION) == PermissionState.GRANTED) {
-            microphonePermissionCallback(call);
-        } else {
-            requestPermissionForAlias(BACKGROUND_MODE_MICROPHONE_PERMISSION, call, "microphonePermissionCallback");
-        }
+        runOnMain(call, () -> {
+            if (!requireResumedActivity(call)) return;
+            if (getPermissionState(BACKGROUND_MODE_MICROPHONE_PERMISSION) == PermissionState.GRANTED) {
+                microphonePermissionCallback(call);
+            } else {
+                requestPermissionForAlias(BACKGROUND_MODE_MICROPHONE_PERMISSION, call, "microphonePermissionCallback");
+            }
+        });
     }
 
     @PermissionCallback

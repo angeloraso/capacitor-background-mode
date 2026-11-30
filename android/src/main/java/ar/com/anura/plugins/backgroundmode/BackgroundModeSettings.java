@@ -21,6 +21,7 @@ public class BackgroundModeSettings implements Serializable {
   public static final Visibility DEFAULT_VISIBILITY = Visibility.PUBLIC;
   public static final Boolean DEFAULT_DISABLE_WEB_VIEW_OPTIMIZATION = true;
   public static final Boolean DEFAULT_ALLOW_MICROPHONE_IN_BACKGROUND = false;
+  public static final Boolean DEFAULT_AUTO_START_ON_BACKGROUND = false;
 
   private String title;
   private String text;
@@ -40,6 +41,7 @@ public class BackgroundModeSettings implements Serializable {
   private Visibility visibility;
   private Boolean disableWebViewOptimization;
   private Boolean allowMicrophoneInBackground;
+  private Boolean autoStartOnBackground;
 
   private BackgroundModeSettings(Builder builder, boolean applyDefaults) {
     if (applyDefaults) {
@@ -61,6 +63,7 @@ public class BackgroundModeSettings implements Serializable {
       this.visibility = builder.visibility != null ? builder.visibility : DEFAULT_VISIBILITY;
       this.disableWebViewOptimization = builder.disableWebViewOptimization != null ? builder.disableWebViewOptimization : DEFAULT_DISABLE_WEB_VIEW_OPTIMIZATION;
       this.allowMicrophoneInBackground = builder.allowMicrophoneInBackground != null ? builder.allowMicrophoneInBackground : DEFAULT_ALLOW_MICROPHONE_IN_BACKGROUND;
+      this.autoStartOnBackground = builder.autoStartOnBackground != null ? builder.autoStartOnBackground : DEFAULT_AUTO_START_ON_BACKGROUND;
     } else {
       this.title = builder.title;
       this.text = builder.text;
@@ -80,6 +83,7 @@ public class BackgroundModeSettings implements Serializable {
       this.visibility = builder.visibility;
       this.disableWebViewOptimization = builder.disableWebViewOptimization;
       this.allowMicrophoneInBackground = builder.allowMicrophoneInBackground;
+      this.autoStartOnBackground = builder.autoStartOnBackground;
     }
   }
 
@@ -103,6 +107,7 @@ public class BackgroundModeSettings implements Serializable {
     private Visibility visibility;
     private Boolean disableWebViewOptimization;
     private Boolean allowMicrophoneInBackground;
+    private Boolean autoStartOnBackground;
 
     public Builder title(String title) { this.title = title; return this; }
     public Builder text(String text) { this.text = text; return this; }
@@ -122,6 +127,8 @@ public class BackgroundModeSettings implements Serializable {
     public Builder visibility(Visibility visibility) { this.visibility = visibility; return this; }
     public Builder disableWebViewOptimization(Boolean disableWebViewOptimization) { this.disableWebViewOptimization = disableWebViewOptimization; return this; }
     public Builder allowMicrophoneInBackground(Boolean allowMicrophoneInBackground) { this.allowMicrophoneInBackground = allowMicrophoneInBackground; return this; }
+
+    public Builder autoStartOnBackground(Boolean value) { this.autoStartOnBackground = value; return this; }
 
     public BackgroundModeSettings build() {
       return new BackgroundModeSettings(this, true);
@@ -200,6 +207,10 @@ public class BackgroundModeSettings implements Serializable {
     return disableWebViewOptimization;
   }
 
+  public boolean isAutoStartOnBackground() {
+    return Boolean.TRUE.equals(autoStartOnBackground);
+  }
+
   public boolean isAllowMicrophoneInBackground() {
     return allowMicrophoneInBackground;
   }
@@ -272,6 +283,10 @@ public class BackgroundModeSettings implements Serializable {
     this.disableWebViewOptimization = disableWebViewOptimization;
   }
 
+  public void setAutoStartOnBackground(boolean autoStartOnBackground) {
+    this.autoStartOnBackground = autoStartOnBackground;
+  }
+
   public void setAllowMicrophoneInBackground(boolean allowMicrophoneInBackground) {
     this.allowMicrophoneInBackground = allowMicrophoneInBackground;
   }
@@ -296,6 +311,7 @@ public class BackgroundModeSettings implements Serializable {
       .visibility(override.visibility != null ? override.visibility : this.visibility)
       .disableWebViewOptimization(override.disableWebViewOptimization != null ? override.disableWebViewOptimization : this.disableWebViewOptimization)
       .allowMicrophoneInBackground(override.allowMicrophoneInBackground != null ? override.allowMicrophoneInBackground : this.allowMicrophoneInBackground)
+      .autoStartOnBackground(override.autoStartOnBackground != null ? override.autoStartOnBackground : this.autoStartOnBackground)
       .build();
   }
 }

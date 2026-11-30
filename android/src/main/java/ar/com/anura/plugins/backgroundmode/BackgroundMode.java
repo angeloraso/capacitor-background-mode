@@ -26,6 +26,7 @@ import androidx.annotation.Nullable;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
+import androidx.lifecycle.Lifecycle;
 
 public class BackgroundMode {
 
@@ -35,7 +36,10 @@ public class BackgroundMode {
     private final AppCompatActivity mActivity;
     private final View mWebView;
     private BackgroundModeSettings mSettings;
-    private boolean mServiceStarted = false;
+    private final Handler lifecycleHandler = new Handler(Looper.getMainLooper());
+    private boolean mPaused = true;
+    private boolean mDestroyed = false;
+    private final Runnable restoreWebViewVisibility;
     private PowerManager.WakeLock wakeLock;
 
     @Nullable
@@ -54,7 +58,7 @@ public class BackgroundMode {
     private boolean mScheduleStartService = false;
 
     // Flag indicates if the plugin is enabled or disabled
-    private boolean mIsDisabled = true;
+    private volatile boolean mIsDisabled = true;
 
     private Callback disableBatteryOptimizationCallback;
     private final ActivityResultLauncher<Intent> activityResultLauncher;
@@ -65,8 +69,14 @@ public class BackgroundMode {
         mWebView = webView;
 
         mSettings = new BackgroundModeSettings.Builder().build();
-        mServiceStarted = BackgroundModeService.isRunning();
-        mIsDisabled = !mServiceStarted;
+        restoreWebViewVisibility = () -> {
+            if (!mDestroyed && isEnabled() && mInBackground && mSettings.isDisableWebViewOptimization()) {
+                mWebView.dispatchWindowVisibilityChanged(View.VISIBLE);
+            }
+        };
+        mInBackground = !activity.getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.STARTED);
+        mPaused = !isActivityResumed();
+        BackgroundModeService.setOwner(this);
 
         activityResultLauncher = activity.registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), (result) -> {
             if (disableBatteryOptimizationCallback != null) {
@@ -74,6 +84,25 @@ public class BackgroundMode {
                 disableBatteryOptimizationCallback = null;
             }
         });
+    }
+
+    // Request while the activity is still visible. onStop is too late for microphone FGS.
+    // A pause can also mean a temporary loss of interaction (e.g. multi-window).
+    public void onPause() {
+        if (isEnabled() && mSettings.isAutoStartOnBackground() && !mDestroyed) {
+            startService(mSettings);
+        }
+        mPaused = true;
+    }
+
+    public boolean isActivityVisible() {
+        return !mDestroyed && !mActivity.isFinishing() &&
+            mActivity.getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.STARTED);
+    }
+
+    public boolean isActivityResumed() {
+        return !mDestroyed && !mActivity.isFinishing() &&
+            mActivity.getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.RESUMED);
     }
 
     public void onStop() {
@@ -91,10 +120,8 @@ public class BackgroundMode {
          * */
         if (mSettings.isDisableWebViewOptimization()) {
             // Wake up the app one second after the WebView has put it to sleep
-            new Handler(Looper.getMainLooper()).postDelayed(
-                () -> mWebView.dispatchWindowVisibilityChanged(View.VISIBLE),
-                1000
-            );
+            lifecycleHandler.removeCallbacks(restoreWebViewVisibility);
+            lifecycleHandler.postDelayed(restoreWebViewVisibility, 1000);
         }
     }
 
@@ -125,71 +152,102 @@ public class BackgroundMode {
 
     public void onResume() {
         mInBackground = false;
+        mPaused = false;
+        lifecycleHandler.removeCallbacks(restoreWebViewVisibility);
+        if (isEnabled() && mSettings.isAutoStartOnBackground()) {
+            stopService(); // Preserve settings and enabled state for the next pause.
+        } else if (isEnabled() && mScheduleStartService) {
+            startService(mSettings);
+        }
         if (backgroundModeEventListener != null) {
             backgroundModeEventListener.onBackgroundModeEvent(EVENT_APP_IN_FOREGROUND);
-        }
-
-        if (mScheduleStartService) {
-            startService(mSettings);
         }
     }
 
     public void onDestroy() {
+        mDestroyed = true;
+        disable();
         releaseWakeLock();
         backgroundModeEventListener = null;
+        BackgroundModeService.clearOwner(this);
     }
 
+    // Mutations and service callbacks run on the main thread.
     public void enable(final BackgroundModeSettings settings) {
+        if (mDestroyed) {
+            throw new IllegalStateException("Activity has been destroyed");
+        }
+        BackgroundModeSettings merged = mSettings.merge(settings);
+        if (merged.isAutoStartOnBackground() && !isActivityVisible()) {
+            throw new IllegalStateException("Automatic background mode must be enabled while the activity is visible");
+        }
+        String error = BackgroundModeService.getRequirementsError(mContext, merged);
+        if (error != null) {
+            throw new IllegalStateException(error);
+        }
+        mSettings = merged;
         mIsDisabled = false;
-        mSettings = mSettings.merge(settings);
-        startService(mSettings);
+        mScheduleStartService = false;
+        if (merged.isAutoStartOnBackground()) {
+            stopService();
+        } else {
+            startService(mSettings);
+        }
     }
 
     public void disable() {
-        stopService();
         mIsDisabled = true;
-    }
-
-    private void startService(final BackgroundModeSettings settings) {
-        if (settings == null) {
-            return;
-        }
-
-        if (mInBackground) {
-            mScheduleStartService = true;
-            return;
-        }
-
-        if (
-            mIsDisabled ||
-            BackgroundModeService.isRunning() ||
-            (settings.isAllowMicrophoneInBackground() && !isMicrophoneEnabled()) ||
-            !areNotificationsEnabled()
-        ) {
-            return;
-        }
-
-        Intent intent = new Intent(mContext, BackgroundModeService.class);
-        intent.putExtra("settings", settings);
-
-        mContext.startForegroundService(intent);
-        mServiceStarted = true;
-        mScheduleStartService = false;
-    }
-
-    private void stopService() {
-        if (!mServiceStarted && !BackgroundModeService.isRunning()) {
-            return;
-        }
-
-        Intent intent = new Intent(mContext, BackgroundModeService.class);
-        mContext.stopService(intent);
-        mServiceStarted = false;
+        stopService();
+        lifecycleHandler.removeCallbacks(restoreWebViewVisibility);
         mSettings = new BackgroundModeSettings.Builder().build();
     }
 
+    private void startService(final BackgroundModeSettings settings) {
+        if (mIsDisabled || mDestroyed || mActivity.isFinishing()) {
+            return;
+        }
+        if (mInBackground || mPaused) {
+            // Only legacy mode retries on resume. Automatic mode never starts late.
+            mScheduleStartService = !settings.isAutoStartOnBackground();
+            return;
+        }
+        mScheduleStartService = false;
+        String error = BackgroundModeService.getRequirementsError(mContext, settings);
+        if (error != null) {
+            stopService();
+            Log.w(TAG, "Background service requirements not met: " + error);
+            return;
+        }
+        if (BackgroundModeService.isRunning() || BackgroundModeService.isStartPending()) {
+            return;
+        }
+        long requestId = BackgroundModeService.prepareStart(settings);
+        Intent intent = new Intent(mContext, BackgroundModeService.class);
+        intent.putExtra("requestId", requestId);
+        try {
+            mContext.startForegroundService(intent);
+        } catch (RuntimeException e) {
+            BackgroundModeService.cancelStart();
+            Log.w(TAG, "Android rejected background service start", e);
+        }
+    }
+
+    private void stopService() {
+        mScheduleStartService = false;
+        BackgroundModeService.cancelStart();
+        try {
+            mContext.stopService(new Intent(mContext, BackgroundModeService.class));
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Unable to stop background service", e);
+        }
+    }
+
     public void updateNotification(BackgroundModeSettings settings) {
+        boolean automatic = mSettings.isAutoStartOnBackground();
         mSettings = mSettings.merge(settings);
+        // Updating a notification must not arm/disarm lifecycle management.
+        // Microphone settings, as before, take effect at the next service start.
+        mSettings.setAutoStartOnBackground(automatic);
         BackgroundModeService.updateRunningNotification(mSettings);
     }
 

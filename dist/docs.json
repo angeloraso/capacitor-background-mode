@@ -17,7 +17,7 @@
         ],
         "returns": "Promise<void>",
         "tags": [],
-        "docs": "",
+        "docs": "Enable/arm the mode. Android rejects missing requirements; automatic mode requires a visible activity.",
         "complexTypes": [
           "Partial",
           "ISettings"
@@ -30,7 +30,7 @@
         "parameters": [],
         "returns": "Promise<void>",
         "tags": [],
-        "docs": "",
+        "docs": "Disarm, cancel pending starts and stop the service.",
         "complexTypes": [],
         "slug": "disable"
       },
@@ -46,7 +46,7 @@
         ],
         "returns": "Promise<void>",
         "tags": [],
-        "docs": "",
+        "docs": "Update/store notification settings. Configure lifecycle mode with enable(); microphone type changes apply on the next service start.",
         "complexTypes": [
           "Partial",
           "ISettings"
@@ -177,7 +177,7 @@
         "parameters": [],
         "returns": "Promise<{ enabled: boolean; }>",
         "tags": [],
-        "docs": "",
+        "docs": "Whether the mode is enabled/armed, independently of service execution.",
         "complexTypes": [],
         "slug": "isenabled"
       },
@@ -187,7 +187,7 @@
         "parameters": [],
         "returns": "Promise<{ activated: boolean; }>",
         "tags": [],
-        "docs": "",
+        "docs": "Whether the foreground service has successfully started and is still running.",
         "complexTypes": [],
         "slug": "isactive"
       },
@@ -401,6 +401,18 @@
           "docs": "Allows the foreground service to use the microphone while the app is in the background.",
           "complexTypes": [],
           "type": "boolean"
+        },
+        {
+          "name": "autoStartOnBackground",
+          "tags": [
+            {
+              "text": "false",
+              "name": "default"
+            }
+          ],
+          "docs": "Android: arm while the activity is visible, start on native onPause, stop on onResume.\nRequest notification/microphone permissions before enabling. Does not request permissions.",
+          "complexTypes": [],
+          "type": "boolean | undefined"
         },
         {
           "name": "visibility",
