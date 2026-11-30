@@ -124,7 +124,7 @@ public class BackgroundModeService extends Service {
             if (!info.enabled) return "BackgroundModeService is disabled";
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 int types = getServiceTypes(settings);
-                if ((info.foregroundServiceType & types) != types) return "Missing foreground service types in AndroidManifest.xml";
+                if ((info.getForegroundServiceType() & types) != types) return "Missing foreground service types in AndroidManifest.xml";
             }
         } catch (PackageManager.NameNotFoundException e) {
             return "Declare BackgroundModeService in AndroidManifest.xml";
